@@ -2,6 +2,7 @@
 <html lang="de">
 <head>
 <meta charset="UTF-8">
+<meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Deine Galerie — Silvis Photography</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -444,8 +445,6 @@
 </div>
 
 <script type="module">
-  import { db } from "../firebase-config.js";
-  import { collection, getDocs, query, where } from "https://www.gstatic.com/firebasejs/10.7.0/firebase-firestore.js";
 
   const params = new URLSearchParams(window.location.search);
   const slug = params.get('g');
@@ -458,7 +457,39 @@ const FUNKTION_LOGIN = "https://us-central1-silvis-galerie.cloudfunctions.net/ga
 const FUNKTION_ABSCHLUSS = "https://us-central1-silvis-galerie.cloudfunctions.net/auswahlAbschliessen";
 const FUNKTION_FAVORIT = "https://us-central1-silvis-galerie.cloudfunctions.net/galerieFavoritSetzen";
 const FUNKTION_ORIGINAL = "https://us-central1-silvis-galerie.cloudfunctions.net/galerieOriginalLink";
-const FUNKTION_VORSCHAU = "https://us-central1-silvis-galerie.cloudfunctions.net/galerieVorschauLinks";
+const FUNKTION_GESCHUETZTE_GALERIE = FUNKTION_LOGIN + "/studio-customers/v1/read";
+let geschuetzteBilder = [];
+const vorschauKennungen = new Map();
+let vorschauAktualisierung = null;
+let naechsteVorschauAktualisierung = 0;
+
+function vorschauenMerken(bilder) {
+  geschuetzteBilder = bilder;
+  for (const bild of bilder) vorschauKennungen.set(bild.previewUrl, bild.id);
+  while (vorschauKennungen.size > 3200) vorschauKennungen.delete(vorschauKennungen.keys().next().value);
+}
+
+document.addEventListener('error', async ({target}) => {
+  if (!(target instanceof HTMLImageElement)) return;
+  const failed = target.src;
+  const id = vorschauKennungen.get(failed);
+  if (!id || !galeriePasswort) return;
+  if (!vorschauAktualisierung && Date.now() >= naechsteVorschauAktualisierung) {
+    naechsteVorschauAktualisierung = Date.now() + 60_000;
+    vorschauAktualisierung = funktionAufrufen(FUNKTION_GESCHUETZTE_GALERIE, {slug, passwort: galeriePasswort})
+      .then(result => vorschauenMerken(result.bilder))
+      .catch(() => {})
+      .finally(() => { vorschauAktualisierung = null; });
+  }
+  await vorschauAktualisierung;
+  const newer = geschuetzteBilder.find(bild => bild.id === id)?.previewUrl;
+  if (newer && newer !== failed && target.src === failed) target.src = newer;
+}, true);
+
+function ausGalerieAntwort(bilder) {
+  const docs = bilder.map(({id, ...daten}) => ({id, data: () => daten}));
+  return {docs, forEach: callback => docs.forEach(callback)};
+}
 
 async function originalLinkAnfordern(bildId) {
   const ergebnis = await funktionAufrufen(FUNKTION_ORIGINAL, {
@@ -482,6 +513,9 @@ async function bildAlsBlobLaden(bildId) {
 async function funktionAufrufen(url, daten) {
   const antwort = await fetch(url, {
     method: "POST",
+    cache: "no-store",
+    referrerPolicy: "no-referrer",
+    redirect: "error",
     headers: {"Content-Type": "application/json"},
     body: JSON.stringify(daten)
   });
@@ -496,35 +530,20 @@ async function funktionAufrufen(url, daten) {
 }
 
   async function galerieLaden() {
-    const q = query(collection(db, 'galerien'), where('slug', '==', slug));
-    const snapshot = await getDocs(q);
-    if (snapshot.empty) {
-      document.body.innerHTML = '<p style="text-align:center; margin-top:100px; font-family:EB Garamond,serif;">Galerie nicht gefunden.</p>';
-      return;
-    }
-    const docSnap = snapshot.docs[0];
-    galerieDocId = docSnap.id;
-    const galerie = docSnap.data();
-    document.getElementById('galerie-titel-login').textContent = galerie.titel;
-
+    document.getElementById('galerie-titel-login').textContent = 'Kundengalerie';
     document.getElementById('passwort-btn').addEventListener('click', async () => {
+      const button = document.getElementById('passwort-btn');
+      if (button.disabled) return;
+      button.disabled = true;
       const eingabe = document.getElementById('passwort-input').value;
-
-      if (galerie.ablaufdatum) {
-        const ablauf = galerie.ablaufdatum.toDate ? galerie.ablaufdatum.toDate() : new Date(galerie.ablaufdatum);
-        if (ablauf.getTime() < Date.now()) {
-          document.getElementById('fehler').textContent = 'Diese Galerie ist leider nicht mehr verfügbar. Bitte melde dich bei Silvi.';
-          return;
-        }
-      }
-
-try {
-  await funktionAufrufen(FUNKTION_LOGIN, {
-    galerieId: galerieDocId,
-    passwort: eingabe
-  });
-
-  galeriePasswort = eingabe;
+      try {
+        const {galerie, galerieId, bilder} = await funktionAufrufen(FUNKTION_GESCHUETZTE_GALERIE, {
+          slug, passwort: eingabe
+        });
+        galerieDocId = galerieId;
+        vorschauenMerken(bilder);
+        galeriePasswort = eingabe;
+        document.getElementById('passwort-input').value = '';
         document.getElementById('login-wrapper').style.display = 'none';
         document.getElementById('galerie-ansicht').style.display = 'block';
         document.getElementById('rail').style.display = 'block';
@@ -574,8 +593,9 @@ try {
         }
      } catch (error) {
   console.error('Galerie-Login fehlgeschlagen:', error);
-  document.getElementById('fehler').textContent =
-    'Passwort falsch oder Galerie momentan nicht verfügbar.';
+  document.getElementById('fehler').textContent = 'Passwort falsch oder Galerie momentan nicht verfügbar.';
+} finally {
+  button.disabled = false;
 }
     });
   }
@@ -632,37 +652,13 @@ document.getElementById('fertig-btn').addEventListener('click', async () => {
   // Checkboxen, "Alle auswählen" und ZIP-Download
   // ==========================================================
   async function downloadGalerieLaden() {
-    const snapshot = await getDocs(collection(db, 'galerien', galerieDocId, 'bilder'));
+    const snapshot = ausGalerieAntwort(geschuetzteBilder);
     const grid = document.getElementById('grid');
     grid.innerHTML = '<p style="grid-column:1/-1; text-align:center; color:var(--ink-soft);">Bilder werden geladen …</p>';
 
-    // Eine einzige Passwortprüfung liefert alle verfügbaren kleinen Vorschaulinks.
-    // Fehlende Vorschaubilder werden vorübergehend wie bisher als Original geladen.
-    let vorschauUrls = new Map();
-    try {
-      const ergebnis = await funktionAufrufen(FUNKTION_VORSCHAU, {
-        galerieId: galerieDocId,
-        passwort: galeriePasswort
-      });
-      vorschauUrls = new Map(ergebnis.bilder.map(b => [b.id, b.url]));
-    } catch (err) {
-      console.warn('Vorschau-Service nicht verfügbar, bisherige Anzeige wird genutzt:', err);
-    }
-
-    const bilder = await Promise.all(snapshot.docs.map(async (docSnap) => {
-      const b = docSnap.data();
-      let url = vorschauUrls.get(docSnap.id);
-      if (!url) {
-        try {
-          url = await originalLinkAnfordern(docSnap.id);
-        } catch (err) {
-          console.error('Bild konnte nicht geladen werden:', err);
-          return null;
-        }
-      }
-      return {id: docSnap.id, dateiId: b.dateiId, url};
+    const verfuegbareBilder = snapshot.docs.map(doc => ({
+      id: doc.id, dateiId: doc.data().dateiId, url: doc.data().previewUrl
     }));
-    const verfuegbareBilder = bilder.filter(Boolean);
 
     document.getElementById('anzahl').style.display = 'none';
     grid.innerHTML = '';
@@ -826,11 +822,17 @@ document.getElementById('fertig-btn').addEventListener('click', async () => {
   // Favoriten mit Herz, "fertig"-Button, Download-Freigabe)
   // ==========================================================
   async function bilderLaden() {
-    const snapshot = await getDocs(collection(db, 'galerien', galerieDocId, 'bilder'));
+    const snapshot = ausGalerieAntwort(geschuetzteBilder);
 
     document.getElementById('download-alle-btn').addEventListener('click', async () => {
       const btn = document.getElementById('download-alle-btn');
-      const aktuelleBilder = await getDocs(collection(db, 'galerien', galerieDocId, 'bilder'));
+      const frisch = await funktionAufrufen(FUNKTION_GESCHUETZTE_GALERIE, {slug, passwort: galeriePasswort}).catch(() => null);
+      if (!frisch) {
+        alert('Die Auswahl konnte nicht geladen werden. Bitte versuche es erneut.');
+        return;
+      }
+      vorschauenMerken(frisch.bilder);
+      const aktuelleBilder = ausGalerieAntwort(frisch.bilder);
       const favoritenDocs = [];
       aktuelleBilder.forEach(docSnap => {
         if (docSnap.data().favorit) favoritenDocs.push({id: docSnap.id, daten: docSnap.data()});
