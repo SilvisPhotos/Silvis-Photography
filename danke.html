@@ -43,6 +43,10 @@
   const box = document.getElementById('box');
 
   async function laden() {
+    if (!sessionId && params.get('kontakt') === 'gesendet') {
+      box.innerHTML = '<h1>Danke für deine Nachricht!</h1><p>Deine Anfrage wurde gesendet. Ich melde mich so bald wie möglich bei dir.</p>';
+      return;
+    }
     if (!sessionId) {
       box.innerHTML = '<h1 class="fehler">Keine Bestellung gefunden</h1><p>Falls du gerade bezahlt hast, versuch bitte den Link aus deiner Stripe-Bestätigungsmail.</p>';
       return;
